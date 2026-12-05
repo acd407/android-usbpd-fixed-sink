@@ -109,6 +109,6 @@ To make host mode the default, change the initialiser to
 ## Related
 
 - [SimpleBoot](https://github.com/acd407/SimpleBoot) — the app side: its own
-  gadget, UDC exclusivity, guards, and the full design write-up:
-  <https://github.com/acd407/SimpleBoot/blob/master/docs/usb-stick.md>.
+  gadget, UDC exclusivity and guards.
+- [docs/usb-stick.md](docs/usb-stick.md) — the full design write-up.
 - The patch is kernel code and stays under GPL-2.0.
