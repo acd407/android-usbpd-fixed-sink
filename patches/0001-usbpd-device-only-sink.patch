@@ -1,0 +1,182 @@
+usb: pd: add device-only fixed-sink mode
+
+A phone used as a USB mass-storage gadget has to look like a real stick
+on the wire.  A real stick is a passive sink: it presents Rd on CC,
+never drives Rp, never sources VBUS, never runs a host stack, and keeps
+no state across VBUS cycles.
+
+Qualcomm's PD engine does the opposite by default: the port is DRP, it
+competes for the source role, and it restores
+POWER_SUPPLY_TYPEC_PR_DUAL on every disconnect.  When a host powers up
+with the cable already attached, it may see a device that keeps trying
+to become the source; its firmware can then refuse to supply VBUS or
+enumerate the device.
+
+Add a device_only module parameter (default on) that pins the port to a
+fixed sink:
+
+  - set the charger's Type-C power role to sink at probe time;
+  - never request the source role;
+  - do not take the source role when a sink is attached;
+  - do not start the xHCI host stack;
+  - keep sink across disconnects instead of restoring DRP;
+  - make port_type writes keep the port a sink.
+
+Set device_only=0 at runtime to restore the previous DRP behaviour.
+
+---
+ drivers/usb/pd/policy_engine.c | 71 ++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 67 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/usb/pd/policy_engine.c b/drivers/usb/pd/policy_engine.c
+index 385ce3b5e..ca0c7d0d8 100644
+--- a/drivers/usb/pd/policy_engine.c
++++ b/drivers/usb/pd/policy_engine.c
+@@ -358,6 +358,16 @@ static void *usbpd_ipc_log;
+ static int min_sink_current = 900;
+ module_param(min_sink_current, int, 0600);
+ 
++/*
++ * Force the Type-C port to stay a fixed sink.  A phone used as a USB stick
++ * must never take the source/host role: doing so requires tearing the xHCI
++ * host stack down again when the real host powers up, and the vendor's
++ * dwc3-msm workqueue teardown deadlocks.  Default on for this device tree.
++ */
++static bool device_only = true;
++module_param(device_only, bool, 0644);
++MODULE_PARM_DESC(device_only, "Keep the Type-C port a fixed sink (device only)");
++
+ #if defined (CONFIG_IDT_P9415) || defined (CONFIG_RX1619)
+ static const u32 default_src_caps[] = { 0x36019032 };	/* VSafe5V @ 0.5A */
+ #else
+@@ -596,6 +606,9 @@ static inline void start_usb_host(struct usbpd *pd, bool ss)
+ 	union power_supply_propval pval;
+ 	int ret = 0;
+ 
++	if (device_only)
++		return;
++
+ 	if (pd->ps_psy) {
+ 		if (cc == ORIENTATION_CC1)
+ 			pval.intval = 1;
+@@ -779,7 +792,8 @@ static int set_power_role(struct usbpd *pd, enum power_role pr)
+ 		val.intval = POWER_SUPPLY_TYPEC_PR_SINK;
+ 		break;
+ 	case PR_SRC:
+-		val.intval = POWER_SUPPLY_TYPEC_PR_SOURCE;
++		val.intval = device_only ? POWER_SUPPLY_TYPEC_PR_SINK :
++					POWER_SUPPLY_TYPEC_PR_SOURCE;
+ 		break;
+ 	}
+ 
+@@ -3811,13 +3825,22 @@ static void handle_disconnect(struct usbpd *pd)
+ 	/* set due to dual_role class "mode" change */
+ 	if (pd->forced_pr != POWER_SUPPLY_TYPEC_PR_NONE)
+ 		val.intval = pd->forced_pr;
++	else if (device_only)
++		/*
++		 * A stick never toggles CC.  Keep the port a fixed sink so
++		 * the host always finds a plain Rd, even after VBUS drops.
++		 */
++		val.intval = POWER_SUPPLY_TYPEC_PR_SINK;
+ 	else
+ 		/* Set CC back to DRP toggle */
+ 		val.intval = POWER_SUPPLY_TYPEC_PR_DUAL;
+ 
+ 	power_supply_set_property(pd->usb_psy,
+ 			POWER_SUPPLY_PROP_TYPEC_POWER_ROLE, &val);
+-	pd->forced_pr = POWER_SUPPLY_TYPEC_PR_NONE;
++	if (device_only)
++		pd->forced_pr = POWER_SUPPLY_TYPEC_PR_SINK;
++	else
++		pd->forced_pr = POWER_SUPPLY_TYPEC_PR_NONE;
+ 
+ 	pd->current_state = PE_UNKNOWN;
+ 	pd_reset_protocol(pd);
+@@ -4068,6 +4091,9 @@ static int usbpd_process_typec_mode(struct usbpd *pd,
+ 		if (pd->current_pr == PR_SRC)
+ 			return 0;
+ 
++		if (device_only)
++			return 0;
++
+ 		pd->current_pr = PR_SRC;
+ 		break;
+ 
+@@ -4303,8 +4329,17 @@ static int usbpd_typec_port_type_set(const struct typec_capability *cap,
+ 
+ 	usbpd_dbg(&pd->dev, "Setting mode to %d\n", type);
+ 
+-	if (type == TYPEC_PORT_DRP)
++	if (type == TYPEC_PORT_DRP) {
++		if (pd->forced_pr == POWER_SUPPLY_TYPEC_PR_NONE && !device_only)
++			return 0;
++
++		/* A device-only port never restores the DRP toggle. */
++		value.intval = device_only ? POWER_SUPPLY_TYPEC_PR_SINK :
++					     POWER_SUPPLY_TYPEC_PR_DUAL;
++		power_supply_set_property(pd->usb_psy,
++				POWER_SUPPLY_PROP_TYPEC_POWER_ROLE, &value);
+ 		return 0;
++	}
+ 
+ 	/*
+ 	 * Forces disconnect on CC and re-establishes connection.
+@@ -4315,6 +4350,16 @@ static int usbpd_typec_port_type_set(const struct typec_capability *cap,
+ 	else if (type == TYPEC_PORT_SRC)
+ 		pd->forced_pr = POWER_SUPPLY_TYPEC_PR_SOURCE;
+ 
++	/*
++	 * Device-only ports are plain sinks, like a USB stick: configure the
++	 * charger straight to Rd-only and skip the disconnect/reconnect dance
++	 * that would otherwise time out and fall back to DRP.
++	 */
++	if (device_only && type == TYPEC_PORT_SNK) {
++		set_power_role(pd, PR_SINK);
++		return 0;
++	}
++
+ 	/* new mode will be applied in disconnect handler */
+ 	set_power_role(pd, PR_NONE);
+ 
+@@ -4325,6 +4370,14 @@ static int usbpd_typec_port_type_set(const struct typec_capability *cap,
+ 	if (!wait_count)
+ 		goto reset_drp;
+ 
++	/*
++	 * A fixed sink needs no connection: the host may be powered off and
++	 * only supply VBUS later.  Keep the forced role instead of falling
++	 * back to DRP.
++	 */
++	if (type == TYPEC_PORT_SNK)
++		return 0;
++
+ 	/* if we cannot have a valid connection, fallback to old role */
+ 	wait_count = 5;
+ 	while (pd->current_pr == PR_NONE && --wait_count)
+@@ -4339,7 +4392,8 @@ static int usbpd_typec_port_type_set(const struct typec_capability *cap,
+ 	usbpd_err(&pd->dev, "setting mode timed out\n");
+ 
+ 	/* Setting it to DRP. HW can figure out new mode */
+-	value.intval = POWER_SUPPLY_TYPEC_PR_DUAL;
++	value.intval = device_only ? POWER_SUPPLY_TYPEC_PR_SINK :
++				     POWER_SUPPLY_TYPEC_PR_DUAL;
+ 	power_supply_set_property(pd->usb_psy,
+ 		POWER_SUPPLY_PROP_TYPEC_POWER_ROLE, &value);
+ 
+@@ -6005,6 +6059,15 @@ struct usbpd *usbpd_create(struct device *parent)
+ 		}
+ 	}
+ 
++	/* Pin the port to sink before the Type-C state machine starts. */
++	if (device_only && pd->usb_psy && !IS_ERR_OR_NULL(pd->typec_port)) {
++		union power_supply_propval v;
++
++		v.intval = POWER_SUPPLY_TYPEC_PR_SINK;
++		power_supply_set_property(pd->usb_psy,
++				POWER_SUPPLY_PROP_TYPEC_POWER_ROLE, &v);
++	}
++
+ 	pd->current_pr = PR_NONE;
+ 	pd->current_dr = DR_NONE;
+ 	list_add_tail(&pd->instance, &_usbpd);
